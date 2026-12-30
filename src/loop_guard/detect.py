@@ -12,6 +12,11 @@ Three signals:
   only: big sessions can be legitimate.
 """
 
+import math
+import posixpath
+import re
+import shlex
+
 TEST_RUNNERS = (
     "pytest",
     "py.test",
@@ -36,12 +41,67 @@ DEFAULTS = {
 }
 
 
+def threshold(value, default):
+    """Return a positive integral threshold, or its default."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+        if math.isfinite(number) and number > 0 and number.is_integer():
+            return int(number)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return default
+
+
+def current_epoch(events):
+    """Select dictionary events after the most recent reset."""
+    if not isinstance(events, (list, tuple)):
+        return []
+    result = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if event.get("kind") == "reset":
+            result = []
+        else:
+            result.append(event)
+    return result
+
+
 def is_test_command(command):
-    """Heuristic: does this shell command look like a test run?"""
-    if not command:
+    """Identify test runners at the start of each shell command segment."""
+    if not isinstance(command, str):
         return False
-    cmd = str(command).strip()
-    return any(cmd == r or cmd.startswith(r + " ") for r in TEST_RUNNERS)
+    for segment in re.split(r"&&|\|\||[;|]", command):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            continue
+        while words:
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+                words.pop(0)
+            elif words[:2] in (["uv", "run"], ["poetry", "run"], ["pipenv", "run"],
+                                ["pnpm", "dlx"], ["pnpm", "exec"], ["bundle", "exec"]):
+                del words[:2]
+            elif words[0] in ("npx", "bunx", "sudo", "time", "env"):
+                words.pop(0)
+            else:
+                break
+        if not words:
+            continue
+        first = words[0].rsplit("/", 1)[-1]
+        if first in ("pytest", "py.test", "jest", "vitest", "mocha", "tox", "nox", "ctest", "rspec", "phpunit"):
+            return True
+        if first in ("python", "python3", "py") and words[1:3] in (["-m", "pytest"], ["-m", "unittest"]):
+            return True
+        if first in ("npm", "yarn", "pnpm", "bun") and (words[1:2] == ["test"] or words[1:3] == ["run", "test"]):
+            return True
+        if first in ("go", "cargo", "deno", "dotnet", "swift", "flutter", "mix", "make", "bazel", "gradle", "gradlew", "./gradlew", "mvn", "rake") and (words[1:2] == ["test"] or first == "rake" and words[1:2] == ["spec"]):
+            return True
+        if any(segment.strip() == r or segment.strip().startswith(r + " ") for r in TEST_RUNNERS):
+            return True
+    return False
 
 
 def normalize_command(command):
@@ -56,20 +116,26 @@ def detect(events, thresholds=None):
     ``summary`` and ``questions`` (3 questions for the human).
     """
     th = dict(DEFAULTS)
-    if thresholds:
-        th.update(thresholds)
+    if isinstance(thresholds, dict):
+        for key, default in DEFAULTS.items():
+            th[key] = threshold(thresholds.get(key, default), default)
     findings = []
 
     edits = {}        # file -> [event, ...]
     test_runs = {}    # normalized command -> count
     tool_calls = 0
-    saw_test_after_first_edit = set()
+    pending_tests = {}
+    between_tests = {}
 
-    for ev in events:
+    for ev in current_epoch(events):
         kind = ev.get("kind")
         if kind == "edit":
             tool_calls += 1
-            f = ev.get("file") or ""
+            f = ev.get("file")
+            f = posixpath.normpath(f.replace("\\", "/")) if isinstance(f, str) and f else ""
+            if f in edits:
+                between_tests[f] = between_tests.get(f, 0) + pending_tests.get(f, 0)
+            pending_tests[f] = 0
             edits.setdefault(f, []).append(ev)
         elif kind == "bash":
             tool_calls += 1
@@ -77,18 +143,17 @@ def detect(events, thresholds=None):
             if is_test_command(cmd):
                 test_runs[cmd] = test_runs.get(cmd, 0) + 1
                 for f in edits:
-                    saw_test_after_first_edit.add(f)
-        elif kind:
+                    pending_tests[f] = pending_tests.get(f, 0) + 1
+        elif kind not in (None, "post", "bypass", "reset"):
             tool_calls += 1
 
     for f, evs in edits.items():
-        if len(evs) >= th["max_file_edits"] and f in saw_test_after_first_edit:
+        if len(evs) >= th["max_file_edits"] and between_tests.get(f, 0) >= 2:
             findings.append({
                 "signal": "churn_loop",
                 "severity": "block",
                 "summary": (
-                    "File edited %d times with test runs in between and no "
-                    "progress: %s" % (len(evs), f or "(unknown file)")
+                    "File edited %d times with at least two test runs between edits: %s" % (len(evs), f or "(unknown file)")
                 ),
                 "detail": {"file": f, "edits": len(evs)},
                 "questions": [
@@ -135,14 +200,19 @@ def detect(events, thresholds=None):
 
 def format_finding(finding):
     """Render a finding as the block message shown to the agent."""
+    if not isinstance(finding, dict):
+        finding = {}
     lines = [
-        "loop-guard: CIRCUIT BREAKER TRIPPED (%s)" % finding["signal"],
+        "loop-guard: CIRCUIT BREAKER TRIPPED (%s)" % finding.get("signal", "unknown"),
         "",
-        finding["summary"],
+        finding.get("summary", "No details available."),
         "",
         "Do not continue the loop. Summarize where you are stuck and answer:",
     ]
-    for i, q in enumerate(finding.get("questions", []), 1):
+    questions = finding.get("questions")
+    if not isinstance(questions, (list, tuple)):
+        questions = []
+    for i, q in enumerate(questions, 1):
         lines.append("  %d. %s" % (i, q))
     lines += [
         "",
