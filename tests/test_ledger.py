@@ -56,7 +56,7 @@ def test_clear_removes_files(tmp_path):
 
 
 def test_session_id_sanitized():
-    assert ledger.safe_session("../../etc/passwd") == "etc-passwd"
+    assert ledger.safe_session("../../etc/passwd").startswith("etc-passwd-")
     assert ledger.safe_session("") == "default"
     assert ledger.safe_session(None) == "default"
 
