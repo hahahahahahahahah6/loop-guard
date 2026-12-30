@@ -17,15 +17,15 @@ Two hooks, one append-only ledger (`~/.config/loop-guard/<session>.jsonl`):
 | Hook | What it does |
 |---|---|
 | `PreToolUse` | Records the tool call, runs detection. Exit `2` blocks the call when a loop is found. |
-| `PostToolUse` | Record-only (reserved for result-aware signals). |
+| `PostToolUse` | Records the tool name, result error flag, and Bash command/test classification; never blocks. |
 
 Three signals:
 
-- **`churn_loop`** (block) — the same file edited N times with test runs in between and no progress. Default N=6.
+- **`churn_loop`** (block) — the same file edited N times, with at least two test runs each between edits of that file. Default N=6.
 - **`test_loop`** (block) — the same test command re-run N times. Default N=6.
 - **`burn`** (warn) — the session passed N tool calls and is still going. Default N=200. Advisory only.
 
-Once tripped, the breaker **stays tripped** until a human runs `loop-guard reset` (the reset is written to the ledger, so the bypass trail survives). Emergency bypass: `LOOP_GUARD_YOLO=1` — also audited in the ledger.
+Once tripped, the breaker **stays tripped** until a human runs `loop-guard reset` (the reset is written to the ledger and starts a new detection epoch). Emergency bypass: `LOOP_GUARD_YOLO=1` — audited on pre hooks; post hooks still record results.
 
 ## Install
 
@@ -41,7 +41,7 @@ Add to your Claude Code settings (see `snippets/hooks.json`):
 {
   "hooks": {
     "PreToolUse": [
-      {"matcher": "Edit|Write|Bash",
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
        "hooks": [{"type": "command", "command": "loop-guard hook --event pre"}]}
     ],
     "PostToolUse": [
@@ -55,9 +55,13 @@ Add to your Claude Code settings (see `snippets/hooks.json`):
 ## CLI
 
 ```bash
-loop-guard status [--session ID]   # session summary + current findings
+loop-guard status [--session ID] [--json]   # session summary + current findings
 loop-guard reset [--session ID]    # clear the breaker (audited)
 ```
+
+Status reports the total number of ledger events and resets, while edit, Bash, and test-run counts and findings cover only the current epoch after the latest reset. JSON status includes these counts, breaker state, and findings. Reset clears breaker state but retains the audit ledger.
+
+Test detection recognizes common runners and shell command segments, including common environment and package-manager wrappers. Relative edit paths are resolved against the hook payload’s `cwd` when provided.
 
 ## Configuration
 
@@ -66,6 +70,8 @@ loop-guard reset [--session ID]    # clear the breaker (audited)
 ```json
 {"max_file_edits": 6, "max_test_runs": 6, "max_tool_calls": 200}
 ```
+
+Thresholds must be positive integers; integral floats and numeric strings are accepted. Invalid values fall back to defaults. Configuration files may include a UTF-8 BOM.
 
 Environment: `LOOP_GUARD_DIR`, `LOOP_GUARD_MAX_FILE_EDITS`, `LOOP_GUARD_MAX_TEST_RUNS`, `LOOP_GUARD_MAX_TOOL_CALLS`, `LOOP_GUARD_YOLO=1`.
 
