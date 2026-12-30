@@ -66,8 +66,9 @@ def test_empty_session_clean():
 
 
 def test_thresholds_configurable():
-    events = [ev("edit", file="a.py") for _ in range(3)]
-    events += [ev("bash", command="pytest", is_test=True)]
+    events = []
+    for _ in range(3):
+        events.extend([ev("edit", file="a.py"), ev("bash", command="pytest", is_test=True)])
     findings = detect.detect(events, {"max_file_edits": 3})
     assert "churn_loop" in [f["signal"] for f in findings]
 
