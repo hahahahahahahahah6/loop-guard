@@ -10,10 +10,12 @@ A companion ``<session_id>.state.json`` holds breaker state
 (``breaker_tripped``, audit trail of resets/bypasses).
 """
 
+import hashlib
 import json
 import os
 import re
 import time
+import tempfile
 
 _SESSION_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -23,15 +25,20 @@ def data_dir():
     d = os.environ.get("LOOP_GUARD_DIR") or os.path.join(
         os.path.expanduser("~"), ".config", "loop-guard"
     )
+    d = os.path.expanduser(d)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def safe_session(session_id):
     """Sanitize a session id so it is safe as a file name."""
-    sid = str(session_id or "default")
-    sid = _SESSION_RE.sub("-", sid).strip("-. ") or "default"
-    return sid[:128]
+    original = str(session_id or "default")
+    sid = _SESSION_RE.sub("-", original).strip("-. ") or "default"
+    reserved = re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", sid, re.I)
+    if sid != original or len(sid) > 128 or reserved:
+        suffix = hashlib.sha256(original.encode("utf-8")).hexdigest()[:10]
+        sid = sid[:117] + "-" + suffix
+    return sid
 
 
 def ledger_path(session_id):
@@ -57,7 +64,7 @@ def read(session_id, limit=None):
     """Read session events, skipping corrupt lines. Never raises."""
     events = []
     try:
-        with open(ledger_path(session_id), encoding="utf-8") as f:
+        with open(ledger_path(session_id), encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -70,15 +77,15 @@ def read(session_id, limit=None):
                     events.append(obj)
     except OSError:
         pass
-    if limit is not None:
-        events = events[-limit:]
+    if isinstance(limit, int):
+        events = events[-limit:] if limit > 0 else []
     return events
 
 
 def load_state(session_id):
     """Load breaker state dict. Returns {} when absent or corrupt."""
     try:
-        with open(state_path(session_id), encoding="utf-8") as f:
+        with open(state_path(session_id), encoding="utf-8-sig") as f:
             obj = json.load(f)
             return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError):
@@ -87,9 +94,24 @@ def load_state(session_id):
 
 def save_state(session_id, state):
     """Persist breaker state dict. Never raises."""
+    temp_path = None
     try:
-        with open(state_path(session_id), "w", encoding="utf-8") as f:
+        path = state_path(session_id)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as f:
+            temp_path = f.name
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+    except OSError:
+        pass
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def clear_state(session_id):
+    """Remove only the breaker state, retaining the ledger."""
+    try:
+        os.remove(state_path(session_id))
     except OSError:
         pass
 
