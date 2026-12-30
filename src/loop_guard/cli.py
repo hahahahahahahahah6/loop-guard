@@ -35,7 +35,7 @@ def load_config():
     cfg = {}
     path = os.path.join(ledger.data_dir(), "config.json")
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             obj = json.load(f)
             if isinstance(obj, dict):
                 cfg.update(obj)
@@ -45,13 +45,8 @@ def load_config():
     for key, env in (("max_file_edits", "LOOP_GUARD_MAX_FILE_EDITS"),
                      ("max_test_runs", "LOOP_GUARD_MAX_TEST_RUNS"),
                      ("max_tool_calls", "LOOP_GUARD_MAX_TOOL_CALLS")):
-        if key in cfg:
-            thresholds[key] = cfg[key]
-        if env in os.environ:
-            try:
-                thresholds[key] = int(os.environ[env])
-            except ValueError:
-                pass
+        value = os.environ.get(env, cfg.get(key, detect.DEFAULTS[key]))
+        thresholds[key] = detect.threshold(value, detect.DEFAULTS[key])
     return thresholds
 
 
@@ -67,25 +62,43 @@ def read_stdin_json():
 def event_from_hook(payload):
     """Translate a Claude Code hook payload into a ledger event (or None)."""
     tool = payload.get("tool_name", "")
-    tool_input = payload.get("tool_input") or {}
-    if tool in ("Edit", "Write"):
-        path = tool_input.get("file_path")
-        if path:
-            return {"kind": "edit", "file": str(path), "tool": tool}
+    if not isinstance(tool, str):
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        path = tool_input.get("notebook_path" if tool == "NotebookEdit" else "file_path")
+        if isinstance(path, str) and path:
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and not os.path.isabs(path):
+                path = os.path.join(cwd, path)
+            return {"kind": "edit", "file": path, "tool": tool}
     elif tool == "Bash":
         cmd = tool_input.get("command")
-        if cmd:
-            return {"kind": "bash",
-                    "command": detect.normalize_command(cmd),
+        if isinstance(cmd, str) and cmd:
+            return {"kind": "bash", "command": detect.normalize_command(cmd),
                     "is_test": detect.is_test_command(cmd)}
-    elif tool:
-        return {"kind": "other", "tool": str(tool)}
+    if tool:
+        return {"kind": "other", "tool": tool}
     return None
 
 
 def cmd_hook(args):
     payload = read_stdin_json()
-    session_id = payload.get("session_id") or "default"
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = "default"
+    if args.event == "post":
+        ev = event_from_hook(payload) or {}
+        tool = payload.get("tool_name")
+        post = {"kind": "post", "tool": tool if isinstance(tool, str) else ""}
+        if ev.get("kind") == "bash":
+            post.update(command=ev["command"], is_test=ev["is_test"])
+        response = payload.get("tool_response")
+        post["is_error"] = bool(isinstance(response, dict) and (response.get("is_error") or response.get("error")))
+        ledger.append(session_id, post)
+        return 0
     yolo = os.environ.get("LOOP_GUARD_YOLO") == "1"
 
     if yolo:
@@ -125,15 +138,24 @@ def cmd_status(args):
     session_id = args.session or "default"
     events = ledger.read(session_id)
     state = ledger.load_state(session_id)
-    edits = sum(1 for e in events if e.get("kind") == "edit")
-    bashes = sum(1 for e in events if e.get("kind") == "bash")
-    tests = sum(1 for e in events if e.get("is_test"))
+    epoch = detect.current_epoch(events)
+    resets = sum(1 for e in events if e.get("kind") == "reset")
+    edits = sum(1 for e in epoch if e.get("kind") == "edit")
+    bashes = sum(1 for e in epoch if e.get("kind") == "bash")
+    tests = sum(1 for e in epoch if e.get("kind") == "bash" and e.get("is_test"))
+    findings = detect.detect(events, load_config())
+    if getattr(args, "json", False):
+        print(json.dumps({"session": ledger.safe_session(session_id), "events": len(events),
+                          "edits": edits, "bash": bashes, "test_runs": tests,
+                          "resets": resets, "breaker_tripped": bool(state.get("breaker_tripped")),
+                          "findings": findings}))
+        return 0
     print("session: %s" % ledger.safe_session(session_id))
     print("events: %d (edits: %d, bash: %d, test runs: %d)"
           % (len(events), edits, bashes, tests))
     print("breaker: %s" % ("TRIPPED" if state.get("breaker_tripped")
                            else "ok"))
-    findings = detect.detect(events, load_config())
+    print("resets: %d" % resets)
     for f in findings:
         print("[%s] %s: %s" % (f["severity"], f["signal"], f["summary"]))
     return 0
@@ -144,7 +166,7 @@ def cmd_reset(args):
     # Audit the reset before clearing, so the bypass trail survives.
     ledger.append(session_id, {"kind": "reset",
                                "note": "breaker state cleared by human"})
-    ledger.clear(session_id)
+    ledger.clear_state(session_id)
     print("loop-guard: breaker reset for session %s"
           % ledger.safe_session(session_id))
     return 0
@@ -163,6 +185,7 @@ def build_parser():
 
     s = sub.add_parser("status", help="Show session summary")
     s.add_argument("--session", default=None)
+    s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_status)
 
     r = sub.add_parser("reset", help="Clear breaker state (audited)")
@@ -176,6 +199,11 @@ def main(argv=None):
     try:
         return args.func(args)
     except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        if args.cmd != "hook":
+            raise
+        sys.stderr.write("loop-guard: hook failed open (%s)\n" % exc)
         return 0
 
 
